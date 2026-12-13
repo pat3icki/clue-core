@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/clue-protocol/clue-core/internal"
 	"github.com/nats-io/nkeys"
 )
 
@@ -25,9 +26,10 @@ type Config struct {
 type Server struct {
 	cfg    *Config
 	signer nkeys.KeyPair
-	issuer *Issuer
 	http   *http.Server
 }
+
+func Parse(cfg *internal.Config) *Config
 
 func NewServer(cfg *Config) (*Server, error) {
 	return nil, nil
