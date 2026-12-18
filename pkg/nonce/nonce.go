@@ -6,9 +6,9 @@
 // as unpadded URL-safe base64 bytes. Check reverses those steps and verifies
 // that the nonce is authentic and has not expired.
 //
-// The active Branca key is read from the CLUE_NONCE_KEY environment variable as
-// URL-safe base64 encoding of exactly 32 bytes. Only the active key is used, so
-// rotating the key invalidates all outstanding nonces.
+// The active Branca key is generated in memory and rotated every 24 hours.
+// Only the active key is used, so rotating invalidates all outstanding nonces.
+// Keys are process-local: a restart also invalidates outstanding nonces.
 //
 // # Example
 //
@@ -25,32 +25,41 @@
 package nonce
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
-	"fmt"
-	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pat3icki/encrypt"
 )
 
-// KeyEnv is the environment variable holding the active Branca key. Its value
-// must be URL-safe base64 (padded or unpadded) of exactly 32 bytes.
-const KeyEnv = "CLUE_NONCE_KEY"
-
 const (
 	keySize         = 32
+	keyTTL          = 24 * time.Hour
 	envelopeVersion = byte(1)
 	headerSize      = 1 + 8 + 4 // version, Unix seconds, nanoseconds
 )
 
-var nowFunc = time.Now
+var (
+	nowFunc     = time.Now
+	randRead    = rand.Read
+	activeNonce atomic.Value // holds nonce
+	rotateMu    sync.Mutex
+)
+
+type nonce struct {
+	key     [keySize]byte
+	created uint64
+}
 
 // Create serializes template data into an authenticated, expiring nonce and
 // returns it as unpadded URL-safe base64 bytes.
 //
-// The expiry must be in the future. The active key is read from KeyEnv. The
-// returned bytes are bound to that key: changing the key invalidates them.
+// The expiry must be in the future and before the active key expires. The
+// returned bytes are bound to the active key: rotating or losing that key
+// invalidates them.
 func Create(template Template, expires time.Time) ([]byte, error) {
 	if template == nil {
 		return nil, ErrNilTemplate
@@ -60,23 +69,26 @@ func Create(template Template, expires time.Time) ([]byte, error) {
 		return nil, ErrInvalidExpiry
 	}
 
-	key, err := loadKey()
-	if err != nil {
-		return nil, err
-	}
-
 	payload, err := template.Data()
 	if err != nil {
-		return nil, fmt.Errorf("nonce: template data: %w", err)
+		return nil, ErrTemplateData
 	}
 	if len(payload) == 0 {
 		return nil, ErrEmptyData
 	}
 
-	envelope := encodeEnvelope(expires, payload)
-	sealed, err := encrypt.Encrypt(&encrypt.Branca{Password: string(key)}, envelope)
+	n, err := currentNonce()
 	if err != nil {
-		return nil, fmt.Errorf("nonce: encrypt: %w", err)
+		return nil, err
+	}
+	if !expires.Before(n.expires()) {
+		return nil, ErrInvalidExpiry
+	}
+
+	envelope := encodeEnvelope(expires, payload)
+	sealed, err := encrypt.Encrypt(&encrypt.Branca{Password: string(n.key[:])}, envelope)
+	if err != nil {
+		return nil, ErrEncrypt
 	}
 
 	out := make([]byte, base64.RawURLEncoding.EncodedLen(len(sealed)))
@@ -94,17 +106,17 @@ func Check(data []byte) error {
 		return err
 	}
 
-	key, err := loadKey()
+	n, err := currentNonce()
 	if err != nil {
 		return err
 	}
 
-	plaintext, mode, err := encrypt.Decrypt(&encrypt.Branca{Password: string(key)}, sealed)
+	plaintext, mode, err := encrypt.Decrypt(&encrypt.Branca{Password: string(n.key[:])}, sealed)
 	if err != nil {
-		return fmt.Errorf("%w: decrypt: %w", ErrInvalidNonce, err)
+		return ErrInvalidNonce
 	}
 	if mode != encrypt.EncryptModeBranca {
-		return fmt.Errorf("%w: unexpected mode %d", ErrInvalidNonce, mode)
+		return ErrInvalidNonce
 	}
 
 	expires, err := decodeEnvelope(plaintext)
@@ -115,6 +127,67 @@ func Check(data []byte) error {
 		return ErrExpired
 	}
 	return nil
+}
+
+func currentNonce() (nonce, error) {
+	now := nowFunc()
+	if n, ok := loadNonce(now); ok {
+		return n, nil
+	}
+
+	rotateMu.Lock()
+	defer rotateMu.Unlock()
+
+	now = nowFunc()
+	if n, ok := loadNonce(now); ok {
+		return n, nil
+	}
+	if now.Unix() <= 0 {
+		return nonce{}, ErrInvalidKey
+	}
+
+	var key [keySize]byte
+	if _, err := randRead(key[:]); err != nil {
+		return nonce{}, ErrInvalidKey
+	}
+
+	n := nonce{
+		key:     key,
+		created: uint64(now.Unix()),
+	}
+	activeNonce.Store(n)
+	return n, nil
+}
+
+func loadNonce(now time.Time) (nonce, bool) {
+	v := activeNonce.Load()
+	if v == nil {
+		return nonce{}, false
+	}
+	n, ok := v.(nonce)
+	if !ok || !n.valid(now) {
+		return nonce{}, false
+	}
+	return n, true
+}
+
+func (n nonce) valid(now time.Time) bool {
+	if n.created == 0 || n.key == ([keySize]byte{}) {
+		return false
+	}
+	nowSec := now.Unix()
+	if nowSec <= 0 {
+		return false
+	}
+	current := uint64(nowSec)
+	if current < n.created {
+		return false
+	}
+	return current-n.created < uint64(keyTTL/time.Second)
+}
+
+func (n nonce) expires() time.Time {
+	return time.Unix(int64(n.created)+int64(keyTTL/time.Second), 0)
 }
 
 func encodeEnvelope(expires time.Time, payload []byte) []byte {
@@ -128,50 +201,32 @@ func encodeEnvelope(expires time.Time, payload []byte) []byte {
 
 func decodeEnvelope(plaintext []byte) (time.Time, error) {
 	if len(plaintext) < headerSize {
-		return time.Time{}, fmt.Errorf("%w: envelope is too short", ErrInvalidNonce)
+		return time.Time{}, ErrInvalidNonce
 	}
 	if plaintext[0] != envelopeVersion {
-		return time.Time{}, fmt.Errorf("%w: unsupported version %d", ErrInvalidNonce, plaintext[0])
+		return time.Time{}, ErrInvalidNonce
 	}
 	if len(plaintext) == headerSize {
-		return time.Time{}, fmt.Errorf("%w: empty payload", ErrInvalidNonce)
+		return time.Time{}, ErrInvalidNonce
 	}
 	sec := int64(binary.BigEndian.Uint64(plaintext[1:9]))
 	nsec := int64(binary.BigEndian.Uint32(plaintext[9:headerSize]))
 	if nsec >= int64(time.Second) {
-		return time.Time{}, fmt.Errorf("%w: invalid nanoseconds %d", ErrInvalidNonce, nsec)
+		return time.Time{}, ErrInvalidNonce
 	}
 	return time.Unix(sec, nsec), nil
 }
 
 func decodeToken(data []byte) ([]byte, error) {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("%w: empty input", ErrInvalidNonce)
+		return nil, ErrInvalidNonce
 	}
 	sealed, err := base64.RawURLEncoding.DecodeString(string(data))
 	if err != nil {
 		sealed, err = base64.URLEncoding.DecodeString(string(data))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: decode base64: %w", ErrInvalidNonce, err)
+		return nil, ErrInvalidNonce
 	}
 	return sealed, nil
-}
-
-func loadKey() ([]byte, error) {
-	encoded := os.Getenv(KeyEnv)
-	if encoded == "" {
-		return nil, fmt.Errorf("%w: %s is not set", ErrInvalidKey, KeyEnv)
-	}
-	key, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		key, err = base64.URLEncoding.DecodeString(encoded)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s is not valid URL-safe base64", ErrInvalidKey, KeyEnv)
-	}
-	if len(key) != keySize {
-		return nil, fmt.Errorf("%w: %s must decode to %d bytes, got %d", ErrInvalidKey, KeyEnv, keySize, len(key))
-	}
-	return key, nil
 }

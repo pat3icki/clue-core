@@ -2,7 +2,6 @@ package nonce
 
 import (
 	"encoding/json"
-	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -23,7 +22,7 @@ type Organisation struct {
 func (o Organisation) Data() ([]byte, error) {
 	data, err := json.Marshal(o)
 	if err != nil {
-		return nil, fmt.Errorf("nonce: encode organisation: %w", err)
+		return nil, ErrTemplateData
 	}
 	return data, nil
 }

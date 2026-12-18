@@ -2,10 +2,10 @@ package nonce
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -26,26 +26,54 @@ type rawTemplate struct {
 
 func (r rawTemplate) Data() ([]byte, error) { return r.data, r.err }
 
-func setKey(t *testing.T, key []byte, padded bool) {
+func setup(t *testing.T, now *time.Time) {
 	t.Helper()
-	encoded := base64.RawURLEncoding.EncodeToString(key)
-	if padded {
-		encoded = base64.URLEncoding.EncodeToString(key)
-	}
-	t.Setenv(KeyEnv, encoded)
+	prevNow := nowFunc
+	prevRand := randRead
+	nowFunc = func() time.Time { return *now }
+	randRead = rand.Read
+	resetNonce(t)
+	t.Cleanup(func() {
+		resetNonce(t)
+		nowFunc = prevNow
+		randRead = prevRand
+	})
 }
 
-func useClock(t *testing.T, now *time.Time) {
+func resetNonce(t *testing.T) {
 	t.Helper()
-	prev := nowFunc
-	nowFunc = func() time.Time { return *now }
-	t.Cleanup(func() { nowFunc = prev })
+	rotateMu.Lock()
+	activeNonce.Store(nonce{})
+	rotateMu.Unlock()
+}
+
+func putNonce(t *testing.T, key []byte, created time.Time) nonce {
+	t.Helper()
+	if len(key) != keySize {
+		t.Fatalf("key length = %d, want %d", len(key), keySize)
+	}
+	var n nonce
+	copy(n.key[:], key)
+	n.created = uint64(created.Unix())
+	rotateMu.Lock()
+	activeNonce.Store(n)
+	rotateMu.Unlock()
+	return n
+}
+
+func loadedNonce(t *testing.T) nonce {
+	t.Helper()
+	v := activeNonce.Load()
+	n, ok := v.(nonce)
+	if !ok {
+		t.Fatalf("active nonce = %T, want nonce", v)
+	}
+	return n
 }
 
 func TestCreateAndCheck(t *testing.T) {
-	setKey(t, testKey, false)
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-	useClock(t, &now)
+	setup(t, &now)
 
 	large := bytes.Repeat([]byte("payload-"), 256)
 	payloads := []struct {
@@ -113,25 +141,104 @@ func isURLSafeBase64(b byte) bool {
 	}
 }
 
-func TestCreateAndCheckPaddedKey(t *testing.T) {
-	setKey(t, testKey, true)
-	now := time.Now()
-	useClock(t, &now)
+func TestKeyLifecycle(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	current := now
+	setup(t, &current)
 
-	token, err := Create(rawTemplate{data: []byte("padded-key")}, now.Add(time.Minute))
+	if n := loadedNonce(t); n.created != 0 {
+		t.Fatalf("initial active nonce = %+v, want empty", n)
+	}
+
+	expires := now.Add(23 * time.Hour)
+	firstToken, err := Create(rawTemplate{data: []byte("first")}, expires)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := Check(token); err != nil {
-		t.Fatalf("Check: %v", err)
+	first := loadedNonce(t)
+	if first.created != uint64(now.Unix()) {
+		t.Fatalf("active nonce created = %d, want %d", first.created, now.Unix())
+	}
+	if first.key == ([keySize]byte{}) {
+		t.Fatal("active nonce key is zero")
+	}
+
+	secondToken, err := Create(rawTemplate{data: []byte("second")}, expires)
+	if err != nil {
+		t.Fatalf("second Create: %v", err)
+	}
+	if got := loadedNonce(t); got != first {
+		t.Fatalf("active nonce changed before expiry: got %+v, want %+v", got, first)
+	}
+	if err := Check(firstToken); err != nil {
+		t.Fatalf("Check first: %v", err)
+	}
+	if err := Check(secondToken); err != nil {
+		t.Fatalf("Check second: %v", err)
+	}
+
+	current = now.Add(keyTTL - time.Second)
+	boundaryToken, err := Create(rawTemplate{data: []byte("boundary")}, current.Add(500*time.Millisecond))
+	if err != nil {
+		t.Fatalf("Create before rotation: %v", err)
+	}
+	if got := loadedNonce(t); got != first {
+		t.Fatalf("active nonce rotated early: got %+v, want %+v", got, first)
+	}
+	if err := Check(boundaryToken); err != nil {
+		t.Fatalf("Check before rotation: %v", err)
+	}
+
+	current = now.Add(keyTTL)
+	if err := Check(firstToken); !errors.Is(err, ErrInvalidNonce) {
+		t.Fatalf("Check old token after rotation = %v, want %v", err, ErrInvalidNonce)
+	}
+	rotated := loadedNonce(t)
+	if rotated.created != uint64(current.Unix()) {
+		t.Fatalf("rotated nonce created = %d, want %d", rotated.created, current.Unix())
+	}
+	if rotated.key == first.key {
+		t.Fatal("key was not rotated")
+	}
+	if err := Check(boundaryToken); !errors.Is(err, ErrInvalidNonce) {
+		t.Fatalf("Check boundary token after rotation = %v, want %v", err, ErrInvalidNonce)
+	}
+
+	newToken, err := Create(rawTemplate{data: []byte("new")}, current.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Create after rotation: %v", err)
+	}
+	if got := loadedNonce(t); got != rotated {
+		t.Fatalf("active nonce changed after rotation: got %+v, want %+v", got, rotated)
+	}
+	if err := Check(newToken); err != nil {
+		t.Fatalf("Check after rotation: %v", err)
+	}
+}
+
+func TestCheckGeneratesKey(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	setup(t, &now)
+
+	if n := loadedNonce(t); n.created != 0 {
+		t.Fatalf("initial active nonce = %+v, want empty", n)
+	}
+	if err := Check([]byte("AAAA")); !errors.Is(err, ErrInvalidNonce) {
+		t.Fatalf("Check = %v, want %v", err, ErrInvalidNonce)
+	}
+	n := loadedNonce(t)
+	if n.created != uint64(now.Unix()) {
+		t.Fatalf("active nonce created = %d, want %d", n.created, now.Unix())
+	}
+	if n.key == ([keySize]byte{}) {
+		t.Fatal("active nonce key is zero")
 	}
 }
 
 func TestExpiryBoundary(t *testing.T) {
-	setKey(t, testKey, false)
 	now := time.Date(2026, 12, 18, 12, 0, 0, 123456789, time.UTC)
 	current := now
-	useClock(t, &current)
+	setup(t, &current)
 
 	expires := now.Add(time.Minute)
 	token, err := Create(rawTemplate{data: []byte("expiring")}, expires)
@@ -156,17 +263,16 @@ func TestExpiryBoundary(t *testing.T) {
 }
 
 func TestCreateValidation(t *testing.T) {
-	setKey(t, testKey, false)
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-	useClock(t, &now)
+	setup(t, &now)
 
 	if _, err := Create(nil, now.Add(time.Minute)); !errors.Is(err, ErrNilTemplate) {
 		t.Fatalf("nil template error = %v, want %v", err, ErrNilTemplate)
 	}
 
 	boom := errors.New("boom")
-	if _, err := Create(rawTemplate{err: boom}, now.Add(time.Minute)); !errors.Is(err, boom) {
-		t.Fatalf("Data error = %v, want %v", err, boom)
+	if _, err := Create(rawTemplate{err: boom}, now.Add(time.Minute)); !errors.Is(err, ErrTemplateData) {
+		t.Fatalf("Data error = %v, want %v", err, ErrTemplateData)
 	}
 
 	for _, tc := range []struct {
@@ -194,52 +300,103 @@ func TestCreateValidation(t *testing.T) {
 			}
 		})
 	}
+
+	for _, expires := range []time.Time{
+		now.Add(keyTTL),
+		now.Add(keyTTL + time.Second),
+	} {
+		t.Run("expiry beyond key "+expires.String(), func(t *testing.T) {
+			if _, err := Create(rawTemplate{data: []byte("x")}, expires); !errors.Is(err, ErrInvalidExpiry) {
+				t.Fatalf("Create error = %v, want %v", err, ErrInvalidExpiry)
+			}
+		})
+	}
+
+	if _, err := Create(rawTemplate{data: []byte("x")}, now.Add(keyTTL-time.Second)); err != nil {
+		t.Fatalf("Create inside key lifetime: %v", err)
+	}
 }
 
-func TestKeyErrors(t *testing.T) {
-	now := time.Now()
-	useClock(t, &now)
+func TestKeyGenerationFailure(t *testing.T) {
+	boom := errors.New("no entropy")
 
-	t.Run("unset create", func(t *testing.T) {
-		t.Setenv(KeyEnv, "")
-		if _, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute)); !errors.Is(err, ErrInvalidKey) {
+	t.Run("create", func(t *testing.T) {
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		setup(t, &now)
+		randRead = func([]byte) (int, error) { return 0, boom }
+
+		_, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute))
+		if !errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("Create error = %v, want %v", err, ErrInvalidKey)
+		}
+		if n := loadedNonce(t); n.created != 0 {
+			t.Fatalf("active nonce = %+v after failure, want empty", n)
 		}
 	})
 
-	t.Run("unset check", func(t *testing.T) {
-		setKey(t, testKey, false)
-		token, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute))
+	t.Run("check", func(t *testing.T) {
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		current := now
+		setup(t, &current)
+		token, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Hour))
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		t.Setenv(KeyEnv, "")
-		if err := Check(token); !errors.Is(err, ErrInvalidKey) {
+
+		current = now.Add(keyTTL)
+		randRead = func([]byte) (int, error) { return 0, boom }
+
+		err = Check(token)
+		if !errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("Check error = %v, want %v", err, ErrInvalidKey)
 		}
 	})
 
-	t.Run("invalid base64", func(t *testing.T) {
-		t.Setenv(KeyEnv, "not-valid-base64!")
+	t.Run("invalid clock", func(t *testing.T) {
+		now := time.Unix(0, 0).UTC()
+		setup(t, &now)
+
 		if _, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute)); !errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("Create error = %v, want %v", err, ErrInvalidKey)
 		}
 	})
+}
 
-	for _, size := range []int{0, 16, 31, 33} {
-		t.Run(fmt.Sprintf("wrong length %d", size), func(t *testing.T) {
-			setKey(t, bytes.Repeat([]byte{1}, size), false)
-			if _, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute)); !errors.Is(err, ErrInvalidKey) {
-				t.Fatalf("Create error = %v, want %v", err, ErrInvalidKey)
+func TestNonceValidity(t *testing.T) {
+	base := time.Unix(1_800_000_000, 0).UTC()
+	var key [keySize]byte
+	key[0] = 1
+	valid := nonce{key: key, created: uint64(base.Unix())}
+
+	cases := []struct {
+		name  string
+		nonce nonce
+		now   time.Time
+		want  bool
+	}{
+		{"valid", valid, base, true},
+		{"valid just before rotation", valid, base.Add(keyTTL - time.Second), true},
+		{"expired at rotation", valid, base.Add(keyTTL), false},
+		{"expired after rotation", valid, base.Add(keyTTL + time.Second), false},
+		{"clock before creation", valid, base.Add(-time.Second), false},
+		{"empty", nonce{}, base, false},
+		{"zero key", nonce{created: valid.created}, base, false},
+		{"zero created", nonce{key: key}, base, false},
+		{"invalid clock", valid, time.Unix(0, 0), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.nonce.valid(tc.now); got != tc.want {
+				t.Fatalf("valid(%s) = %v, want %v", tc.now, got, tc.want)
 			}
 		})
 	}
 }
 
 func TestCheckRejectsInvalid(t *testing.T) {
-	setKey(t, testKey, false)
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-	useClock(t, &now)
+	setup(t, &now)
+	putNonce(t, testKey, now)
 
 	valid, err := Create(rawTemplate{data: []byte("valid")}, now.Add(time.Minute))
 	if err != nil {
@@ -283,30 +440,36 @@ func TestCheckRejectsInvalid(t *testing.T) {
 		})
 	}
 
+	t.Run("padded token", func(t *testing.T) {
+		padded := base64.URLEncoding.EncodeToString(sealed)
+		if err := Check([]byte(padded)); err != nil {
+			t.Fatalf("Check padded token: %v", err)
+		}
+	})
+
 	t.Run("wrong key", func(t *testing.T) {
-		other := bytes.Repeat([]byte{0x24}, keySize)
-		setKey(t, other, false)
+		putNonce(t, bytes.Repeat([]byte{0x24}, keySize), now)
 		if err := Check(valid); !errors.Is(err, ErrInvalidNonce) {
 			t.Fatalf("Check error = %v, want %v", err, ErrInvalidNonce)
 		}
 	})
 
 	t.Run("wrong mode", func(t *testing.T) {
-		setKey(t, testKey, false)
-		sealed, err := encrypt.Encrypt(&encrypt.AES_GCM{Key: testKey}, []byte("aes token"))
+		putNonce(t, testKey, now)
+		aes, err := encrypt.Encrypt(&encrypt.AES_GCM{Key: testKey}, []byte("aes token"))
 		if err != nil {
 			t.Fatalf("encrypt AES-GCM: %v", err)
 		}
-		if err := Check(encode(sealed)); !errors.Is(err, ErrInvalidNonce) {
+		if err := Check(encode(aes)); !errors.Is(err, ErrInvalidNonce) {
 			t.Fatalf("Check error = %v, want %v", err, ErrInvalidNonce)
 		}
 	})
 }
 
 func TestCheckEnvelopeValidation(t *testing.T) {
-	setKey(t, testKey, false)
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-	useClock(t, &now)
+	setup(t, &now)
+	putNonce(t, testKey, now)
 
 	seal := func(plaintext []byte) []byte {
 		t.Helper()
@@ -358,9 +521,8 @@ func TestCheckEnvelopeValidation(t *testing.T) {
 }
 
 func TestConcurrentCreateAndCheck(t *testing.T) {
-	setKey(t, testKey, false)
-	now := time.Now()
-	useClock(t, &now)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	setup(t, &now)
 
 	const (
 		workers = 16
@@ -368,7 +530,6 @@ func TestConcurrentCreateAndCheck(t *testing.T) {
 	)
 
 	var wg sync.WaitGroup
-	errs := make(chan error, workers*rounds)
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(id int) {
@@ -376,20 +537,15 @@ func TestConcurrentCreateAndCheck(t *testing.T) {
 			for j := 0; j < rounds; j++ {
 				token, err := Create(Organisation{ID: uint64(id*rounds + j), Address: testOrg}, now.Add(time.Minute))
 				if err != nil {
-					errs <- fmt.Errorf("Create: %w", err)
+					t.Errorf("worker %d Create: %v", id, err)
 					return
 				}
 				if err := Check(token); err != nil {
-					errs <- fmt.Errorf("Check: %w", err)
+					t.Errorf("worker %d Check: %v", id, err)
 					return
 				}
 			}
 		}(i)
 	}
 	wg.Wait()
-	close(errs)
-
-	for err := range errs {
-		t.Error(err)
-	}
 }
