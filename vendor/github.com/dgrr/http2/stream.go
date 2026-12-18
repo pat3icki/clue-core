@@ -1,0 +1,147 @@
+package http2
+
+import (
+	"sync"
+	"time"
+
+	"github.com/valyala/fasthttp"
+)
+
+type StreamState int8
+
+const (
+	StreamStateIdle StreamState = iota
+	StreamStateReserved
+	StreamStateOpen
+	StreamStateHalfClosed
+	StreamStateClosed
+)
+
+func (ss StreamState) String() string {
+	switch ss {
+	case StreamStateIdle:
+		return "Idle"
+	case StreamStateReserved:
+		return "Reserved"
+	case StreamStateOpen:
+		return "Open"
+	case StreamStateHalfClosed:
+		return "HalfClosed"
+	case StreamStateClosed:
+		return "Closed"
+	}
+
+	return "IDK"
+}
+
+type Stream struct {
+	id                  uint32
+	window              int64
+	state               StreamState
+	ctx                 *fasthttp.RequestCtx
+	scheme              []byte
+	path                []byte
+	previousHeaderBytes []byte
+
+	// request pseudo-header bookkeeping, used to enforce RFC 7540 8.1.2.
+	pseudoMethod    bool
+	pseudoScheme    bool
+	pseudoPath      bool
+	pseudoAuthority bool
+	// regularSeen is set once a non-pseudo header is decoded in the block.
+	// Any pseudo-header after that point is invalid.
+	regularSeen bool
+
+	// content-length declared by the request, and the number of DATA bytes
+	// received so far, used to validate the two match (RFC 7540 8.1.2.6).
+	contentLength    int
+	hasContentLength bool
+	recvBody         int
+
+	// pendingData holds response body bytes that have not been sent yet
+	// because the flow-control window is exhausted. pendingEnd records whether
+	// END_STREAM must be set once pendingData is fully flushed.
+	pendingData []byte
+	pendingEnd  bool
+	// responded is set once the response has been generated and handed to the
+	// writer, so the half-closed handling does not run the handler twice.
+	responded bool
+
+	// keeps track of the number of header blocks received
+	headerBlockNum int
+
+	// original type
+	origType        FrameType
+	startedAt       time.Time
+	headersFinished bool
+}
+
+var streamPool = sync.Pool{
+	New: func() interface{} {
+		return &Stream{}
+	},
+}
+
+func NewStream(id uint32, win int32) *Stream {
+	strm := streamPool.Get().(*Stream)
+	strm.id = id
+	strm.window = int64(win)
+	strm.state = StreamStateIdle
+	strm.headersFinished = false
+	strm.startedAt = time.Time{}
+	strm.previousHeaderBytes = strm.previousHeaderBytes[:0]
+	strm.ctx = nil
+	strm.scheme = []byte("https")
+	strm.path = strm.path[:0]
+	strm.pseudoMethod = false
+	strm.pseudoScheme = false
+	strm.pseudoPath = false
+	strm.pseudoAuthority = false
+	strm.regularSeen = false
+	strm.contentLength = 0
+	strm.hasContentLength = false
+	strm.recvBody = 0
+	strm.pendingData = strm.pendingData[:0]
+	strm.pendingEnd = false
+	strm.responded = false
+	strm.origType = 0
+	strm.headerBlockNum = 0
+
+	return strm
+}
+
+func (s *Stream) ID() uint32 {
+	return s.id
+}
+
+func (s *Stream) SetID(id uint32) {
+	s.id = id
+}
+
+func (s *Stream) State() StreamState {
+	return s.state
+}
+
+func (s *Stream) SetState(state StreamState) {
+	s.state = state
+}
+
+func (s *Stream) Window() int32 {
+	return int32(s.window)
+}
+
+func (s *Stream) SetWindow(win int32) {
+	s.window = int64(win)
+}
+
+func (s *Stream) IncrWindow(win int32) {
+	s.window += int64(win)
+}
+
+func (s *Stream) Ctx() *fasthttp.RequestCtx {
+	return s.ctx
+}
+
+func (s *Stream) SetData(ctx *fasthttp.RequestCtx) {
+	s.ctx = ctx
+}
