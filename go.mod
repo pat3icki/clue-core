@@ -8,12 +8,12 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys v1.6.0
 	github.com/aws/aws-sdk-go-v2/config v1.33.26
 	github.com/aws/aws-sdk-go-v2/service/kms v1.63.3
+	github.com/clue-protocol/contract v1.3.0-beta.0.20261212043223-331585800c25
 	github.com/dgrr/http2 v0.4.0
 	github.com/ethereum/go-ethereum v1.17.11
 	github.com/fasthttp/router v1.5.4
 	github.com/hashicorp/vault/api v1.23.0
 	github.com/miekg/pkcs11 v1.1.2
-	github.com/nats-io/nkeys v0.4.18
 	github.com/pat3icki/encrypt v0.0.0-20260805224932-8a9390ffc6bb
 	github.com/valyala/fasthttp v1.83.0
 	google.golang.org/api v0.317.0
