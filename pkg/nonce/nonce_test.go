@@ -1,262 +1,395 @@
 package nonce
 
 import (
-	"context"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
-	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/clue-protocol/contract/out/go/treasury"
-	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/pat3icki/encrypt"
 )
 
 var (
-	testTreasury = common.HexToAddress("0x1000000000000000000000000000000000000001")
-	testOrg      = common.HexToAddress("0x2000000000000000000000000000000000000002")
+	testKey = bytes.Repeat([]byte{0x42}, keySize)
+	testOrg = common.HexToAddress("0x2000000000000000000000000000000000000002")
 )
 
-type fakeCaller struct {
-	id     uint64
-	record treasury.IClueTreasuryOrganisation
-	idErr  error
-	recErr error
-	ctx    context.Context
+type rawTemplate struct {
+	data []byte
+	err  error
 }
 
-func (f *fakeCaller) CodeAt(ctx context.Context, contract common.Address, blockNumber *big.Int) ([]byte, error) {
-	return []byte{0x01}, nil
+func (r rawTemplate) Data() ([]byte, error) { return r.data, r.err }
+
+func setKey(t *testing.T, key []byte, padded bool) {
+	t.Helper()
+	encoded := base64.RawURLEncoding.EncodeToString(key)
+	if padded {
+		encoded = base64.URLEncoding.EncodeToString(key)
+	}
+	t.Setenv(KeyEnv, encoded)
 }
 
-func (f *fakeCaller) CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error) {
-	f.ctx = ctx
+func useClock(t *testing.T, now *time.Time) {
+	t.Helper()
+	prev := nowFunc
+	nowFunc = func() time.Time { return *now }
+	t.Cleanup(func() { nowFunc = prev })
+}
 
-	parsed, err := treasury.ClueTreasuryMetaData.GetAbi()
-	if err != nil {
-		return nil, err
-	}
-	if len(call.Data) < 4 {
-		return nil, errors.New("calldata too short")
-	}
-	method, err := parsed.MethodById(call.Data[:4])
-	if err != nil {
-		return nil, err
+func TestCreateAndCheck(t *testing.T) {
+	setKey(t, testKey, false)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	useClock(t, &now)
+
+	large := bytes.Repeat([]byte("payload-"), 256)
+	payloads := []struct {
+		name     string
+		template Template
+	}{
+		{"organisation", Organisation{ID: 7, Address: testOrg}},
+		{"short", rawTemplate{data: []byte("x")}},
+		{"binary", rawTemplate{data: []byte{0, 1, 2, 0xff, '\n'}}},
+		{"large", rawTemplate{data: large}},
 	}
 
-	switch method.Name {
-	case "organisationId":
-		if f.idErr != nil {
-			return nil, f.idErr
-		}
-		return method.Outputs.Pack(f.id)
-	case "organisationOf":
-		if f.recErr != nil {
-			return nil, f.recErr
-		}
-		return method.Outputs.Pack(f.record)
+	for _, tc := range payloads {
+		t.Run(tc.name, func(t *testing.T) {
+			token, err := Create(tc.template, now.Add(time.Minute))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if len(token) == 0 {
+				t.Fatal("token is empty")
+			}
+			for _, b := range token {
+				if !isURLSafeBase64(b) {
+					t.Fatalf("token contains non URL-safe base64 byte %q in %q", b, token)
+				}
+			}
+			if bytes.Contains(token, []byte("=")) {
+				t.Fatalf("token is padded: %q", token)
+			}
+			if _, err := base64.RawURLEncoding.DecodeString(string(token)); err != nil {
+				t.Fatalf("token is not decoded by RawURLEncoding: %v", err)
+			}
+			if err := Check(token); err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+		})
+	}
+}
+
+func TestOrganisationData(t *testing.T) {
+	org := Organisation{ID: 7, Address: testOrg}
+	data, err := org.Data()
+	if err != nil {
+		t.Fatalf("Data: %v", err)
+	}
+
+	var decoded Organisation
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("decode %q: %v", data, err)
+	}
+	if decoded != org {
+		t.Fatalf("decoded = %+v, want %+v", decoded, org)
+	}
+}
+
+func isURLSafeBase64(b byte) bool {
+	switch {
+	case b >= 'A' && b <= 'Z',
+		b >= 'a' && b <= 'z',
+		b >= '0' && b <= '9',
+		b == '-', b == '_':
+		return true
 	default:
-		return nil, fmt.Errorf("unexpected method %q", method.Name)
+		return false
 	}
 }
 
-type fakeTemplate struct {
-	parsed   treasury.IClueTreasuryOrganisation
-	parseErr error
-	checkFn  func(string) error
-}
+func TestCreateAndCheckPaddedKey(t *testing.T) {
+	setKey(t, testKey, true)
+	now := time.Now()
+	useClock(t, &now)
 
-func (t *fakeTemplate) Parse(org treasury.IClueTreasuryOrganisation) (string, error) {
-	t.parsed = org
-	if t.parseErr != nil {
-		return "", t.parseErr
-	}
-	return "nonce:" + org.Name, nil
-}
-
-func (t *fakeTemplate) Check(nonce string) error {
-	if t.checkFn != nil {
-		return t.checkFn(nonce)
-	}
-	if !strings.HasPrefix(nonce, "nonce:") {
-		return errors.New("missing prefix")
-	}
-	return nil
-}
-
-func newConfig(f *fakeCaller) (*Config, *fakeTemplate) {
-	tmpl := &fakeTemplate{}
-	return &Config{
-		Treasury: testTreasury,
-		Template: tmpl,
-		Client:   f,
-	}, tmpl
-}
-
-func registeredCaller() *fakeCaller {
-	return &fakeCaller{
-		id: 7,
-		record: treasury.IClueTreasuryOrganisation{
-			Id:                7,
-			Name:              "acme",
-			ContractAddress:   testOrg,
-			VerificationLevel: 2,
-		},
-	}
-}
-
-func TestCreate(t *testing.T) {
-	f := registeredCaller()
-	cfg, tmpl := newConfig(f)
-
-	got, err := Create(context.Background(), cfg, testOrg)
+	token, err := Create(rawTemplate{data: []byte("padded-key")}, now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if want := "nonce:acme"; got != want {
-		t.Fatalf("nonce = %q, want %q", got, want)
-	}
-	if tmpl.parsed != f.record {
-		t.Errorf("parsed record = %+v, want %+v", tmpl.parsed, f.record)
+	if err := Check(token); err != nil {
+		t.Fatalf("Check: %v", err)
 	}
 }
 
-func TestCreateParseError(t *testing.T) {
-	parseErr := errors.New("bad template")
-	cfg, tmpl := newConfig(registeredCaller())
-	tmpl.parseErr = parseErr
+func TestExpiryBoundary(t *testing.T) {
+	setKey(t, testKey, false)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 123456789, time.UTC)
+	current := now
+	useClock(t, &current)
 
-	if _, err := Create(context.Background(), cfg, testOrg); !errors.Is(err, parseErr) {
-		t.Fatalf("Create error = %v, want %v", err, parseErr)
-	}
-}
-
-func TestCreateAllowsEmptyName(t *testing.T) {
-	f := registeredCaller()
-	f.record.Name = ""
-	cfg, _ := newConfig(f)
-
-	if _, err := Create(context.Background(), cfg, testOrg); err != nil {
+	expires := now.Add(time.Minute)
+	token, err := Create(rawTemplate{data: []byte("expiring")}, expires)
+	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+
+	current = expires.Add(-time.Nanosecond)
+	if err := Check(token); err != nil {
+		t.Fatalf("Check just before expiry: %v", err)
+	}
+
+	current = expires
+	if err := Check(token); !errors.Is(err, ErrExpired) {
+		t.Fatalf("Check at expiry = %v, want %v", err, ErrExpired)
+	}
+
+	current = expires.Add(time.Second)
+	if err := Check(token); !errors.Is(err, ErrExpired) {
+		t.Fatalf("Check after expiry = %v, want %v", err, ErrExpired)
+	}
 }
 
-func TestCreateContext(t *testing.T) {
-	cfg, _ := newConfig(registeredCaller())
-	type key struct{}
-	ctx := context.WithValue(context.Background(), key{}, "value")
+func TestCreateValidation(t *testing.T) {
+	setKey(t, testKey, false)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	useClock(t, &now)
 
-	if _, err := Create(ctx, cfg, testOrg); err != nil {
-		t.Fatalf("Create: %v", err)
+	if _, err := Create(nil, now.Add(time.Minute)); !errors.Is(err, ErrNilTemplate) {
+		t.Fatalf("nil template error = %v, want %v", err, ErrNilTemplate)
 	}
-	if got := cfg.Client.(*fakeCaller).ctx.Value(key{}); got != "value" {
-		t.Errorf("contract call ctx = %v, want value", got)
+
+	boom := errors.New("boom")
+	if _, err := Create(rawTemplate{err: boom}, now.Add(time.Minute)); !errors.Is(err, boom) {
+		t.Fatalf("Data error = %v, want %v", err, boom)
 	}
-}
 
-func TestCreateInvalidConfig(t *testing.T) {
-	tmpl := &fakeTemplate{}
-
-	tests := []struct {
+	for _, tc := range []struct {
 		name string
-		cfg  *Config
-		org  common.Address
-		want error
+		data []byte
 	}{
-		{"nil config", nil, testOrg, ErrNilConfig},
-		{"nil template", &Config{Treasury: testTreasury, Client: &fakeCaller{}}, testOrg, ErrNilTemplate},
-		{"nil client", &Config{Treasury: testTreasury, Template: tmpl}, testOrg, ErrNilClient},
-		{"zero treasury", &Config{Template: tmpl, Client: &fakeCaller{}}, testOrg, ErrInvalidTreasury},
-		{"zero org", &Config{Treasury: testTreasury, Template: tmpl, Client: &fakeCaller{}}, common.Address{}, ErrInvalidOrganisation},
+		{"nil", nil},
+		{"empty", []byte{}},
+	} {
+		t.Run("empty data "+tc.name, func(t *testing.T) {
+			if _, err := Create(rawTemplate{data: tc.data}, now.Add(time.Minute)); !errors.Is(err, ErrEmptyData) {
+				t.Fatalf("Create error = %v, want %v", err, ErrEmptyData)
+			}
+		})
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if _, err := Create(context.Background(), tt.cfg, tt.org); !errors.Is(err, tt.want) {
-				t.Fatalf("Create error = %v, want %v", err, tt.want)
+
+	for _, expires := range []time.Time{
+		{},
+		now,
+		now.Add(-time.Second),
+	} {
+		t.Run("expiry "+expires.String(), func(t *testing.T) {
+			if _, err := Create(rawTemplate{data: []byte("x")}, expires); !errors.Is(err, ErrInvalidExpiry) {
+				t.Fatalf("Create error = %v, want %v", err, ErrInvalidExpiry)
 			}
 		})
 	}
 }
 
-func TestCreateOrganisationNotRegistered(t *testing.T) {
-	f := registeredCaller()
-	f.id = 0
-	cfg, _ := newConfig(f)
+func TestKeyErrors(t *testing.T) {
+	now := time.Now()
+	useClock(t, &now)
 
-	_, err := Create(context.Background(), cfg, testOrg)
-	if !errors.Is(err, ErrOrganisationNotRegistered) {
-		t.Fatalf("Create error = %v, want %v", err, ErrOrganisationNotRegistered)
-	}
-}
+	t.Run("unset create", func(t *testing.T) {
+		t.Setenv(KeyEnv, "")
+		if _, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute)); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Create error = %v, want %v", err, ErrInvalidKey)
+		}
+	})
 
-func TestCreateRecordMismatch(t *testing.T) {
-	tests := []struct {
-		name   string
-		mutate func(*treasury.IClueTreasuryOrganisation)
-	}{
-		{"id mismatch", func(r *treasury.IClueTreasuryOrganisation) { r.Id = 8 }},
-		{"address mismatch", func(r *treasury.IClueTreasuryOrganisation) {
-			r.ContractAddress = common.HexToAddress("0x3000000000000000000000000000000000000003")
-		}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := registeredCaller()
-			tt.mutate(&f.record)
-			cfg, _ := newConfig(f)
+	t.Run("unset check", func(t *testing.T) {
+		setKey(t, testKey, false)
+		token, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		t.Setenv(KeyEnv, "")
+		if err := Check(token); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Check error = %v, want %v", err, ErrInvalidKey)
+		}
+	})
 
-			_, err := Create(context.Background(), cfg, testOrg)
-			if !errors.Is(err, ErrOrganisationRecordMismatch) {
-				t.Fatalf("Create error = %v, want %v", err, ErrOrganisationRecordMismatch)
+	t.Run("invalid base64", func(t *testing.T) {
+		t.Setenv(KeyEnv, "not-valid-base64!")
+		if _, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute)); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Create error = %v, want %v", err, ErrInvalidKey)
+		}
+	})
+
+	for _, size := range []int{0, 16, 31, 33} {
+		t.Run(fmt.Sprintf("wrong length %d", size), func(t *testing.T) {
+			setKey(t, bytes.Repeat([]byte{1}, size), false)
+			if _, err := Create(rawTemplate{data: []byte("x")}, now.Add(time.Minute)); !errors.Is(err, ErrInvalidKey) {
+				t.Fatalf("Create error = %v, want %v", err, ErrInvalidKey)
 			}
 		})
 	}
 }
 
-func TestCreateCallErrors(t *testing.T) {
-	rpcErr := errors.New("rpc down")
+func TestCheckRejectsInvalid(t *testing.T) {
+	setKey(t, testKey, false)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	useClock(t, &now)
 
-	f := registeredCaller()
-	f.idErr = rpcErr
-	cfg, _ := newConfig(f)
-	if _, err := Create(context.Background(), cfg, testOrg); !errors.Is(err, rpcErr) {
-		t.Fatalf("organisationId error = %v, want %v", err, rpcErr)
+	valid, err := Create(rawTemplate{data: []byte("valid")}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(string(valid))
+	if err != nil {
+		t.Fatalf("decode valid: %v", err)
 	}
 
-	f = registeredCaller()
-	f.recErr = rpcErr
-	cfg, _ = newConfig(f)
-	if _, err := Create(context.Background(), cfg, testOrg); !errors.Is(err, rpcErr) {
-		t.Fatalf("organisationOf error = %v, want %v", err, rpcErr)
+	tampered := append([]byte(nil), sealed...)
+	tampered[len(tampered)-1] ^= 0x01
+
+	wrongPrefix := append([]byte(nil), sealed...)
+	wrongPrefix[0] ^= 0x01
+
+	encode := func(raw []byte) []byte {
+		out := make([]byte, base64.RawURLEncoding.EncodedLen(len(raw)))
+		base64.RawURLEncoding.Encode(out, raw)
+		return out
+	}
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"empty", nil},
+		{"not base64", []byte("!!!!")},
+		{"too short", encode([]byte{1, 2})},
+		{"random bytes", encode([]byte("not a branca token"))},
+		{"truncated", valid[:len(valid)-4]},
+		{"tampered ciphertext", encode(tampered)},
+		{"tampered prefix", encode(wrongPrefix)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := Check(tc.data); !errors.Is(err, ErrInvalidNonce) {
+				t.Fatalf("Check error = %v, want %v", err, ErrInvalidNonce)
+			}
+		})
+	}
+
+	t.Run("wrong key", func(t *testing.T) {
+		other := bytes.Repeat([]byte{0x24}, keySize)
+		setKey(t, other, false)
+		if err := Check(valid); !errors.Is(err, ErrInvalidNonce) {
+			t.Fatalf("Check error = %v, want %v", err, ErrInvalidNonce)
+		}
+	})
+
+	t.Run("wrong mode", func(t *testing.T) {
+		setKey(t, testKey, false)
+		sealed, err := encrypt.Encrypt(&encrypt.AES_GCM{Key: testKey}, []byte("aes token"))
+		if err != nil {
+			t.Fatalf("encrypt AES-GCM: %v", err)
+		}
+		if err := Check(encode(sealed)); !errors.Is(err, ErrInvalidNonce) {
+			t.Fatalf("Check error = %v, want %v", err, ErrInvalidNonce)
+		}
+	})
+}
+
+func TestCheckEnvelopeValidation(t *testing.T) {
+	setKey(t, testKey, false)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	useClock(t, &now)
+
+	seal := func(plaintext []byte) []byte {
+		t.Helper()
+		sealed, err := encrypt.Encrypt(&encrypt.Branca{Password: string(testKey)}, plaintext)
+		if err != nil {
+			t.Fatalf("encrypt: %v", err)
+		}
+		out := make([]byte, base64.RawURLEncoding.EncodedLen(len(sealed)))
+		base64.RawURLEncoding.Encode(out, sealed)
+		return out
+	}
+
+	validEnvelope := encodeEnvelope(now.Add(time.Minute), []byte("payload"))
+
+	short := make([]byte, headerSize-1)
+	short[0] = envelopeVersion
+
+	wrongVersion := append([]byte(nil), validEnvelope...)
+	wrongVersion[0] = envelopeVersion + 1
+
+	emptyPayload := append([]byte(nil), validEnvelope[:headerSize]...)
+
+	badNanos := append([]byte(nil), validEnvelope...)
+	badNanos[9] = 0x3b
+	badNanos[10] = 0x9a
+	badNanos[11] = 0xca
+	badNanos[12] = 0x00 // 1_000_000_000 nanoseconds
+
+	cases := []struct {
+		name      string
+		plaintext []byte
+	}{
+		{"too short", short},
+		{"wrong version", wrongVersion},
+		{"empty payload", emptyPayload},
+		{"invalid nanoseconds", badNanos},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := Check(seal(tc.plaintext)); !errors.Is(err, ErrInvalidNonce) {
+				t.Fatalf("Check error = %v, want %v", err, ErrInvalidNonce)
+			}
+		})
+	}
+
+	if err := Check(seal(validEnvelope)); err != nil {
+		t.Fatalf("Check crafted valid envelope: %v", err)
 	}
 }
 
-func TestValidate(t *testing.T) {
-	tmpl := &fakeTemplate{}
+func TestConcurrentCreateAndCheck(t *testing.T) {
+	setKey(t, testKey, false)
+	now := time.Now()
+	useClock(t, &now)
 
-	t.Run("valid", func(t *testing.T) {
-		if err := Validate(tmpl, "nonce:payload"); err != nil {
-			t.Fatalf("Validate: %v", err)
-		}
-	})
+	const (
+		workers = 16
+		rounds  = 25
+	)
 
-	t.Run("nil template", func(t *testing.T) {
-		if err := Validate(nil, "nonce:payload"); !errors.Is(err, ErrNilTemplate) {
-			t.Fatalf("Validate error = %v, want %v", err, ErrNilTemplate)
-		}
-	})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*rounds)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < rounds; j++ {
+				token, err := Create(Organisation{ID: uint64(id*rounds + j), Address: testOrg}, now.Add(time.Minute))
+				if err != nil {
+					errs <- fmt.Errorf("Create: %w", err)
+					return
+				}
+				if err := Check(token); err != nil {
+					errs <- fmt.Errorf("Check: %w", err)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
 
-	t.Run("empty nonce", func(t *testing.T) {
-		if err := Validate(tmpl, ""); !errors.Is(err, ErrEmptyNonce) {
-			t.Fatalf("Validate error = %v, want %v", err, ErrEmptyNonce)
-		}
-	})
-
-	t.Run("check failure", func(t *testing.T) {
-		bad := &fakeTemplate{checkFn: func(string) error { return errors.New("bad nonce") }}
-		if err := Validate(bad, "garbage"); !errors.Is(err, ErrInvalidNonce) {
-			t.Fatalf("Validate error = %v, want %v", err, ErrInvalidNonce)
-		}
-	})
+	for err := range errs {
+		t.Error(err)
+	}
 }

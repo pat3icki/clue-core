@@ -1,94 +1,177 @@
-// Package nonce issues and validates nonces bound to organisations registered
-// in the ClueTreasury contract.
+// Package nonce issues and checks encrypted, expiring nonces.
+//
+// A Template supplies the plaintext bound into a nonce. Create places the
+// plaintext in an envelope with a version and an absolute expiry, encrypts the
+// envelope with Branca from github.com/pat3icki/encrypt, and returns the result
+// as unpadded URL-safe base64 bytes. Check reverses those steps and verifies
+// that the nonce is authentic and has not expired.
+//
+// The active Branca key is read from the CLUE_NONCE_KEY environment variable as
+// URL-safe base64 encoding of exactly 32 bytes. Only the active key is used, so
+// rotating the key invalidates all outstanding nonces.
+//
+// # Example
+//
+//	token, err := nonce.Create(nonce.Organisation{
+//		ID:      7,
+//		Address: org,
+//	}, time.Now().Add(10*time.Minute))
+//	if err != nil {
+//		return err
+//	}
+//	if err := nonce.Check(token); err != nil {
+//		return err
+//	}
 package nonce
 
 import (
-	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"os"
+	"time"
 
-	"github.com/clue-protocol/contract/out/go/treasury"
-	"github.com/ethereum/go-ethereum/accounts/abi/bind"
-	"github.com/ethereum/go-ethereum/common"
+	"github.com/pat3icki/encrypt"
 )
 
-// Template turns an organisation record into a nonce and checks nonces.
-type Template interface {
-	Parse(treasury.IClueTreasuryOrganisation) (string, error)
-	Check(string) error
-}
+// KeyEnv is the environment variable holding the active Branca key. Its value
+// must be URL-safe base64 (padded or unpadded) of exactly 32 bytes.
+const KeyEnv = "CLUE_NONCE_KEY"
 
-// Config wires the nonce package to a treasury deployment and a template.
-type Config struct {
-	Treasury common.Address
-	Template Template
-	Client   bind.ContractCaller
-}
+const (
+	keySize         = 32
+	envelopeVersion = byte(1)
+	headerSize      = 1 + 8 + 4 // version, Unix seconds, nanoseconds
+)
 
-// Create issues a nonce for org. It reads the organisation id and record from
-// the ClueTreasury at cfg.Treasury and hands the record to cfg.Template.Parse.
-// The returned string is the template's nonce.
-func Create(ctx context.Context, cfg *Config, org common.Address) (string, error) {
-	if cfg == nil {
-		return "", ErrNilConfig
-	}
-	if cfg.Template == nil {
-		return "", ErrNilTemplate
-	}
-	if cfg.Client == nil {
-		return "", ErrNilClient
-	}
-	if cfg.Treasury == (common.Address{}) {
-		return "", ErrInvalidTreasury
-	}
-	if org == (common.Address{}) {
-		return "", ErrInvalidOrganisation
-	}
+var nowFunc = time.Now
 
-	caller, err := treasury.NewClueTreasuryCaller(cfg.Treasury, cfg.Client)
-	if err != nil {
-		return "", fmt.Errorf("nonce: bind treasury: %w", err)
-	}
-
-	opts := &bind.CallOpts{Context: ctx}
-
-	id, err := caller.OrganisationId(opts, org)
-	if err != nil {
-		return "", fmt.Errorf("nonce: organisation id: %w", err)
-	}
-	if id == 0 {
-		return "", fmt.Errorf("%w: %s", ErrOrganisationNotRegistered, org.Hex())
-	}
-
-	record, err := caller.OrganisationOf(opts, id)
-	if err != nil {
-		return "", fmt.Errorf("nonce: organisation record: %w", err)
-	}
-	if record.Id != id || record.ContractAddress != org {
-		return "", fmt.Errorf("%w: id %d, org %s", ErrOrganisationRecordMismatch, id, org.Hex())
-	}
-
-	nonce, err := cfg.Template.Parse(record)
-	if err != nil {
-		return "", fmt.Errorf("nonce: parse record: %w", err)
-	}
-
-	return nonce, nil
-}
-
-// Validate reports whether nonce is a well-formed, authentic nonce according to
-// template. It only asks the template to check the nonce; the on-chain
-// organisation record cannot be checked without a chain client.
-func Validate(template Template, nonce string) error {
+// Create serializes template data into an authenticated, expiring nonce and
+// returns it as unpadded URL-safe base64 bytes.
+//
+// The expiry must be in the future. The active key is read from KeyEnv. The
+// returned bytes are bound to that key: changing the key invalidates them.
+func Create(template Template, expires time.Time) ([]byte, error) {
 	if template == nil {
-		return ErrNilTemplate
+		return nil, ErrNilTemplate
 	}
-	if nonce == "" {
-		return ErrEmptyNonce
-	}
-
-	if err := template.Check(nonce); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidNonce, err)
+	now := nowFunc()
+	if expires.IsZero() || !expires.After(now) {
+		return nil, ErrInvalidExpiry
 	}
 
+	key, err := loadKey()
+	if err != nil {
+		return nil, err
+	}
+
+	payload, err := template.Data()
+	if err != nil {
+		return nil, fmt.Errorf("nonce: template data: %w", err)
+	}
+	if len(payload) == 0 {
+		return nil, ErrEmptyData
+	}
+
+	envelope := encodeEnvelope(expires, payload)
+	sealed, err := encrypt.Encrypt(&encrypt.Branca{Password: string(key)}, envelope)
+	if err != nil {
+		return nil, fmt.Errorf("nonce: encrypt: %w", err)
+	}
+
+	out := make([]byte, base64.RawURLEncoding.EncodedLen(len(sealed)))
+	base64.RawURLEncoding.Encode(out, sealed)
+	return out, nil
+}
+
+// Check decodes and authenticates data produced by Create and verifies that
+// it has not expired. It returns ErrInvalidNonce when the input is not valid
+// URL-safe base64, was produced with another key, or is otherwise malformed.
+// An authentic but expired nonce returns ErrExpired.
+func Check(data []byte) error {
+	sealed, err := decodeToken(data)
+	if err != nil {
+		return err
+	}
+
+	key, err := loadKey()
+	if err != nil {
+		return err
+	}
+
+	plaintext, mode, err := encrypt.Decrypt(&encrypt.Branca{Password: string(key)}, sealed)
+	if err != nil {
+		return fmt.Errorf("%w: decrypt: %w", ErrInvalidNonce, err)
+	}
+	if mode != encrypt.EncryptModeBranca {
+		return fmt.Errorf("%w: unexpected mode %d", ErrInvalidNonce, mode)
+	}
+
+	expires, err := decodeEnvelope(plaintext)
+	if err != nil {
+		return err
+	}
+	if !nowFunc().Before(expires) {
+		return ErrExpired
+	}
 	return nil
+}
+
+func encodeEnvelope(expires time.Time, payload []byte) []byte {
+	envelope := make([]byte, headerSize+len(payload))
+	envelope[0] = envelopeVersion
+	binary.BigEndian.PutUint64(envelope[1:9], uint64(expires.Unix()))
+	binary.BigEndian.PutUint32(envelope[9:headerSize], uint32(expires.Nanosecond()))
+	copy(envelope[headerSize:], payload)
+	return envelope
+}
+
+func decodeEnvelope(plaintext []byte) (time.Time, error) {
+	if len(plaintext) < headerSize {
+		return time.Time{}, fmt.Errorf("%w: envelope is too short", ErrInvalidNonce)
+	}
+	if plaintext[0] != envelopeVersion {
+		return time.Time{}, fmt.Errorf("%w: unsupported version %d", ErrInvalidNonce, plaintext[0])
+	}
+	if len(plaintext) == headerSize {
+		return time.Time{}, fmt.Errorf("%w: empty payload", ErrInvalidNonce)
+	}
+	sec := int64(binary.BigEndian.Uint64(plaintext[1:9]))
+	nsec := int64(binary.BigEndian.Uint32(plaintext[9:headerSize]))
+	if nsec >= int64(time.Second) {
+		return time.Time{}, fmt.Errorf("%w: invalid nanoseconds %d", ErrInvalidNonce, nsec)
+	}
+	return time.Unix(sec, nsec), nil
+}
+
+func decodeToken(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w: empty input", ErrInvalidNonce)
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(string(data))
+	if err != nil {
+		sealed, err = base64.URLEncoding.DecodeString(string(data))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode base64: %w", ErrInvalidNonce, err)
+	}
+	return sealed, nil
+}
+
+func loadKey() ([]byte, error) {
+	encoded := os.Getenv(KeyEnv)
+	if encoded == "" {
+		return nil, fmt.Errorf("%w: %s is not set", ErrInvalidKey, KeyEnv)
+	}
+	key, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		key, err = base64.URLEncoding.DecodeString(encoded)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s is not valid URL-safe base64", ErrInvalidKey, KeyEnv)
+	}
+	if len(key) != keySize {
+		return nil, fmt.Errorf("%w: %s must decode to %d bytes, got %d", ErrInvalidKey, KeyEnv, keySize, len(key))
+	}
+	return key, nil
 }

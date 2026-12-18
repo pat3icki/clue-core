@@ -3,22 +3,17 @@ package nonce
 import "errors"
 
 var (
-	// ErrNilConfig is returned when Create is called without a configuration.
-	ErrNilConfig = errors.New("nonce: nil config")
-	// ErrNilTemplate is returned when no Template is configured or supplied.
+	// ErrNilTemplate is returned when Create is called without a template.
 	ErrNilTemplate = errors.New("nonce: nil template")
-	// ErrNilClient is returned when no chain client is configured.
-	ErrNilClient = errors.New("nonce: nil client")
-	// ErrInvalidTreasury is returned when the treasury address is the zero address.
-	ErrInvalidTreasury = errors.New("nonce: invalid treasury address")
-	// ErrInvalidOrganisation is returned when the organisation address is the zero address.
-	ErrInvalidOrganisation = errors.New("nonce: invalid organisation address")
-	// ErrOrganisationNotRegistered is returned when the treasury has no id for the organisation.
-	ErrOrganisationNotRegistered = errors.New("nonce: organisation not registered")
-	// ErrOrganisationRecordMismatch is returned when the treasury record does not belong to the organisation.
-	ErrOrganisationRecordMismatch = errors.New("nonce: organisation record mismatch")
-	// ErrEmptyNonce is returned when Validate is called with an empty nonce.
-	ErrEmptyNonce = errors.New("nonce: empty nonce")
-	// ErrInvalidNonce is returned when a nonce does not pass the template check.
+	// ErrEmptyData is returned when Template.Data produces no bytes.
+	ErrEmptyData = errors.New("nonce: empty template data")
+	// ErrInvalidExpiry is returned when expires is zero or not in the future.
+	ErrInvalidExpiry = errors.New("nonce: invalid expiry")
+	// ErrInvalidKey is returned when the configured Branca key is missing or malformed.
+	ErrInvalidKey = errors.New("nonce: invalid key")
+	// ErrInvalidNonce is returned when a nonce is malformed, tampered with or
+	// cannot be authenticated with the active key.
 	ErrInvalidNonce = errors.New("nonce: invalid nonce")
+	// ErrExpired is returned when a nonce is authentic but its expiry has passed.
+	ErrExpired = errors.New("nonce: expired")
 )
